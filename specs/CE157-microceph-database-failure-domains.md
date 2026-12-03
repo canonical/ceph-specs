@@ -1,0 +1,130 @@
+---
+index: CE157
+title: MicroCeph database failure domains
+type: implementation
+status: drafting
+created: 2026-11-06
+authors:
+  - John Ramsden
+reviewers: []
+---
+
+# MicroCeph database failure domains
+
+## Abstract
+
+MicroCeph records availability zones (AZs) for storage placement but does not use them to place database replicas. Using those zones for the database without restarting live members requires a change to how Microcluster bootstraps and joins a cluster.
+
+## Rationale
+
+MicroCeph uses Microcluster to run dqlite. A *failure domain* tells dqlite which members could fail together. Dqlite already prefers to place voting replicas in different domains. Without domain assignments, it cannot tell that two members are in different AZs. The proposed change would leave Ceph storage placement unchanged.
+
+Microcluster v3.1.3 can [save a member’s failure domain](https://github.com/canonical/microcluster/blob/v3.1.3/doc/api.md#L117-L122), but dqlite must restart to use the new value. Even MicroCeph’s [`PreJoin` hook](https://github.com/canonical/microcluster/blob/v3.1.3/microcluster/types/hooks.go#L78-L80) runs after the member has joined, when it may already be voting. If one of three voters is offline, restarting a second breaks quorum and stops management writes.
+
+## Specification
+
+**Upstream prerequisite:** We will ask the Microcluster maintainers to support starting dqlite in the failure domain for the member’s requested AZ. This must work on the first database start, both at bootstrap and on join, including the first join from a new AZ. Enable AZ-based database placement only once MicroCeph ships a Microcluster version with that support.
+
+### Replace host tags with zone assignments
+
+MicroCeph [introduced `host_tags` for storage placement](https://github.com/canonical/microceph/commit/783a26a3e98e3bb33dba634dbd28ffd38658c9a5). Its only tag is `availability-zone`. Replace `host_tags` with two tables: `availability_zones` gives each zone name a stable numeric ID, and `member_availability_zones` records which zone each member belongs to. Ceph can use the name and dqlite can use the ID from the same assignment.
+
+```sql
+CREATE TABLE availability_zones (
+  id   INTEGER PRIMARY KEY CHECK (id > 0),
+  name TEXT NOT NULL COLLATE BINARY UNIQUE CHECK (name <> '')
+);
+
+CREATE TABLE member_availability_zones (
+  member_id INTEGER PRIMARY KEY REFERENCES core_cluster_members(id) ON DELETE CASCADE,
+  zone_id   INTEGER NOT NULL REFERENCES availability_zones(id) ON DELETE RESTRICT
+);
+```
+
+On upgrade, copy the existing `availability-zone` tags into both tables in one schema migration transaction. Verify that every tagged member keeps its zone name before dropping `host_tags` in that transaction. This does not change the join policy or request a restart.
+
+A member can have at most one assignment. Members in the same zone share one `zone_id`. A member without an AZ has no assignment row. Reserve ID `0` for dqlite’s default domain; do not create a zone for it.
+
+When recording an AZ, look up or allocate its ID and save the member’s assignment in one transaction. Reuse a matching assignment; reject a conflicting one. Removing a member deletes only its assignment. Keep the zone even after its last member leaves so the name keeps its ID.
+
+#### Example: three members in two zones
+
+Before the change, `host_tags` stores one label per member:
+
+| id | member_id | key | value |
+| ---: | ---: | --- | --- |
+| 41 | 101 | availability-zone | blue |
+| 42 | 102 | availability-zone | blue |
+| 43 | 103 | availability-zone | green |
+
+After the change, `availability_zones` stores each name once. The IDs below are examples:
+
+| id | name |
+| ---: | --- |
+| 1 | blue |
+| 2 | green |
+
+`member_availability_zones` connects each member to its zone:
+
+| member_id | zone_id |
+| ---: | ---: |
+| 101 | 1 |
+| 102 | 1 |
+| 103 | 2 |
+
+### Select the database join policy
+
+Add the `domain_metadata` table with columns `key` (text primary key) and `value` (integer). Add the `database-failure-domain-policy-version` setting to this table. An absent row or value `0` keeps existing join behaviour. Value `1` requires new members to start in their AZ’s domain; it does not restart existing members. Reject an unreadable or unsupported version rather than treating it as `0`.
+
+### Bootstrap and join in the requested AZ
+
+Keep `--availability-zone` as the placement input. Supplying an AZ at bootstrap selects policy `1`; without an AZ, keep policy `0` and the existing storage placement rules. Under policy `1`, every joining member must supply a valid AZ. If the member cannot start in its assigned domain, fail the bootstrap or join rather than start in domain `0` and restart to correct it.
+
+Use the same bootstrap rule for `microceph cluster adopt`, which creates a new management database. Deferring Ceph setup with `--defer-ceph` does not change these rules.
+
+### Stage existing members without restarts
+
+Add the command `microceph cluster enable-database-failure-domains` and the MicroCeph endpoint `POST /1.0/cluster/database-domains/stage`. Have the command call this endpoint on any healthy member. Do not run it on upgrade. Finish any join, removal or upgrade first and keep membership fixed until the command returns.
+
+Add the capability `database-failure-domain-v1` to the `supported` list served by `GET /1.0/cluster/capabilities`. Advertise it only when the daemon can both stage existing members without restarting them and use the required Microcluster support for AZ-based bootstrap and join. The capability means the software supports the feature, not that a running member has activated its assigned domain.
+
+1. Before writing, query `GET /1.0/cluster/capabilities?target=NAME` for every member. Require `database-failure-domain-v1` and an assignment in `member_availability_zones` for each. Name any member that cannot be verified or has no assignment. Do not invent or change its AZ.
+2. Read `failure-domain` from each member’s `daemon.yaml` before writing to that member. If the file cannot be read or parsed, stop without changing it. A missing field in a valid file means `0`. Compare the saved ID with the member’s assigned `zone_id`:
+   - If the IDs match, skip the write.
+   - If the saved ID is `0`, set only `failure-domain` to the assigned ID with [`PATCH /core/1.0/daemon/config?restart=false`](https://github.com/canonical/microcluster/blob/v3.1.3/doc/api.md#L109-L122). Read the file again to verify the change.
+   - If the saved ID is a different nonzero value, stop without overwriting it. For example: `node-103: expected 2 for green, found 7; left unchanged`. Writing `2` first would hide the conflict.
+3. Once every saved ID is verified, check that membership is unchanged and set `database-failure-domain-policy-version` to `1` in the same transaction. Report which members still need a restart. New joins use their assigned ID immediately.
+
+If staging stops partway, report what failed. Leave the policy unchanged and keep any IDs already saved. On retry, use the same assignments and repeat the read-before-write check. Staging does not restart a database, service or host.
+
+### Activate during maintenance
+
+Microcluster already loads `failure-domain` from `daemon.yaml` when MicroCeph starts. An unplanned restart can therefore activate a saved ID even if staging did not finish.
+
+Leave restart timing to the operator.
+
+An automatic rolling migration would have to recheck which members can vote at each step. If a restart request timed out, it could not safely assume that the voter was back. Saving `failure-domain` without issuing restarts avoids that uncertainty, and avoids cluster-wide serialization complexity.
+
+### Report saved and active domains
+
+Add the read-only `microceph cluster status` command backed by `GET /1.0/cluster/database-domains`. Example payload:
+
+```json
+{
+  "policy": 1,
+  "members": [
+    {"name": "node-101", "zone": "blue", "expected": 1, "saved": 1, "active": 1},
+    {"name": "node-102", "zone": "blue", "expected": 1, "saved": 1, "active": 0},
+    {"name": "node-103", "zone": "green", "expected": 2, "saved": 2, "active": null},
+    {"name": "node-104", "zone": null, "expected": null, "saved": 0, "active": 0}
+  ]
+}
+```
+
+Read `active` from the member’s running dqlite instance; if it cannot be queried, return `null` rather than copying `saved`.
+
+Mark a member **configured** when `saved` matches its assigned ID. Show `pending restart` if it is configured but `active` is still `0`, and `unassigned` if it has no assigned zone. Name members with conflicting IDs and show `unknown` for unreadable values (`null` in the API). Report the cluster as **active** only under policy `1`, when all three IDs are known and match on every member.
+
+## Further Information
+
+Microcluster’s [failure-domain discussion](https://github.com/canonical/microcluster/pull/629#discussion_r2879460525) records why configuration before initialization was deferred. The [dqlite placement rules](https://github.com/canonical/go-dqlite/blob/v3.0.4/app/roles.go#L146-L204) describe how the database uses domains when assigning voters.
