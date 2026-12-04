@@ -92,14 +92,13 @@ Add the command `microceph cluster enable-database-failure-domains` and the Micr
 
 Add the capability `database-failure-domain-v1` to the `supported` list served by `GET /1.0/cluster/capabilities`. Advertise it only when the daemon can both stage existing members without restarting them and use the required Microcluster support for AZ-based bootstrap and join. The capability means the software supports the feature, not that a running member has activated its assigned domain.
 
-1. Before writing, query `GET /1.0/cluster/capabilities?target=NAME` for every member. Require `database-failure-domain-v1` and an assignment in `member_availability_zones` for each. Name any member that cannot be verified or has no assignment. Do not invent or change its AZ.
-2. Read `failure-domain` from each member’s `daemon.yaml` before writing to that member. If the file cannot be read or parsed, stop without changing it. A missing field in a valid file means `0`. Compare the saved ID with the member’s assigned `zone_id`:
-   - If the IDs match, skip the write.
-   - If the saved ID is `0`, set only `failure-domain` to the assigned ID with [`PATCH /core/1.0/daemon/config?restart=false`](https://github.com/canonical/microcluster/blob/v3.1.3/doc/api.md#L109-L122). Read the file again to verify the change.
-   - If the saved ID is a different nonzero value, stop without overwriting it. For example: `node-103: expected 2 for green, found 7; left unchanged`. Writing `2` first would hide the conflict.
-3. Once every saved ID is verified, check that membership is unchanged and set `database-failure-domain-policy-version` to `1` in the same transaction. Report which members still need a restart. New joins use their assigned ID immediately.
+1. **Check every member before writing to any member.** Query `GET /1.0/cluster/capabilities?target=NAME` for `database-failure-domain-v1`, look up the member’s assigned `zone_id` in `member_availability_zones`, and read `failure-domain` from its `daemon.yaml`. A missing field in a valid file means `0`. A matching ID needs no write; `0` needs staging; any other ID is a conflict. If a check fails, finish checking the other members and report every affected member and reason. Make no changes if any member is unreachable, lacks the capability or assignment, has an unreadable or invalid file, or has a conflict.
+2. **Stage only missing IDs.** After preflight succeeds, re-read each member’s saved ID before deciding whether to write. Skip a match. Stop on a read error or conflict without overwriting the file (for example, `node-103: expected 2 for green, found 7; left unchanged`). For `0`, set only `failure-domain` to the assigned ID with [`PATCH /core/1.0/daemon/config?restart=false`](https://github.com/canonical/microcluster/blob/v3.1.3/doc/api.md#L109-L122), then read the file again to verify the change.
+3. **Enable the join policy.** Once every saved ID matches its assignment, check that membership is unchanged and set `database-failure-domain-policy-version` to `1` in the same transaction, unless it is already `1`. New joins use their assigned ID immediately.
 
-If staging stops partway, report what failed. Leave the policy unchanged and keep any IDs already saved. On retry, use the same assignments and repeat the read-before-write check. Staging does not restart a database, service or host.
+Run the same checks even when the policy is already `1`. If every saved ID matches, succeed without writing. Report a member whose saved ID matches but whose active ID is still `0` as `pending restart`, not as a staging failure.
+
+If staging fails after preflight, report what failed, leave the policy unchanged, and keep any IDs already saved. A retry uses the same assignments and skips those IDs. Staging never restarts a database, service or host.
 
 ### Activate during maintenance
 
