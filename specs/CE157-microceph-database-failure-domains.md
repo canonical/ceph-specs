@@ -23,7 +23,9 @@ Microcluster v3.1.3 can [save a member’s failure domain](https://github.com/ca
 
 ## Specification
 
-**Upstream prerequisite:** We will ask the Microcluster maintainers to support starting dqlite in the failure domain for the member’s requested AZ. This must work on the first database start, both at bootstrap and on join, including the first join from a new AZ. Enable AZ-based database placement only once MicroCeph ships a Microcluster version with that support.
+**Upstream prerequisite:** Ask Microcluster for a generic, optional hook that receives the current local database settings and returns the settings dqlite should use on its first start. If there is no hook, or the hook returns the settings unchanged, Microcluster uses the existing settings. On join, the hook should run after the token is accepted and provide an authenticated client for the member that accepted it.
+
+MicroCeph would return the settings with the numeric `failure-domain` for the requested AZ. Microcluster, not the hook, would save those settings in `daemon.yaml` and start dqlite with them. This keeps AZ names and lookups in MicroCeph and leaves the join token unchanged. Enable AZ-based database placement only once MicroCeph ships this support. **Microcluster feature request:** [issue link pending].
 
 ### Replace host tags with zone assignments
 
@@ -79,6 +81,8 @@ Add the `domain_metadata` table with columns `key` (text primary key) and `value
 ### Bootstrap and join in the requested AZ
 
 Keep `--availability-zone` as the placement input. Supplying an AZ at bootstrap selects policy `1`; without an AZ, keep policy `0` and the existing storage placement rules. Under policy `1`, every joining member must supply a valid AZ. If the member cannot start in its assigned domain, fail the bootstrap or join rather than start in domain `0` and restart to correct it.
+
+At bootstrap there is no database to query. MicroCeph would use ID `1` for the first named AZ and record that name with the same ID once the database opens. On join, only the joining member lacks a database: its hook would ask MicroCeph on the admitting member to look up the requested AZ, or allocate an ID if this is the first join from that zone.
 
 Use the same bootstrap rule for `microceph cluster adopt`, which creates a new management database. Deferring Ceph setup with `--defer-ceph` does not change these rules.
 
