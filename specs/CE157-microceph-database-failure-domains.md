@@ -125,7 +125,7 @@ Add the read-only `microceph cluster status` command backed by `GET /1.0/cluster
 }
 ```
 
-Read `active` from the member’s running dqlite instance; if it cannot be queried, return `null` rather than copying `saved`.
+To get a member’s active failure domain, connect to its running dqlite instance and call go-dqlite’s [`Client.Describe()`](https://github.com/canonical/go-dqlite/blob/v3.0.4/client/client.go#L267-L297). Report `NodeMetadata.FailureDomain` as `active`. If the member cannot be queried, report `null` rather than the saved value. No new Microcluster endpoint is needed.
 
 Mark a member **configured** when `saved` matches its assigned ID. Show `pending restart` if it is configured but `active` is still `0`, and `unassigned` if it has no assigned zone. Name members with conflicting IDs and show `unknown` for unreadable values (`null` in the API). Report the cluster as **active** only under policy `1`, when all three IDs are known and match on every member.
 
