@@ -2,11 +2,14 @@
 index: CE157
 title: MicroCeph database failure domains
 type: implementation
-status: drafting
+status: approved
 created: 2026-11-06
 authors:
   - John Ramsden
-reviewers: []
+reviewers:
+  - name: Peter Sabaini
+    status: approved
+    date: 2026-12-04
 ---
 
 # MicroCeph database failure domains
